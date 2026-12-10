@@ -255,6 +255,19 @@ foreach ($folder in $profileFolders) {
     $serviceJsonPath = Join-Path $folder.FullName "service.json"
     Set-Content -Path $serviceJsonPath -Value $serviceConfig -Encoding UTF8
     Write-Host "  -> Perfil '$($folder.Name)' pre-configurado para rtmp://localhost:1935/live [OK]" -ForegroundColor Green
+
+    # Pre-configura keyframe de 1 segundo (essencial para HLS de baixa latencia sem travamentos)
+    $encoderJsonPath = Join-Path $folder.FullName "streamEncoder.json"
+    $encoderConfig = '{"bitrate":8000,"keyint_sec":1,"preset":"balanced","profile":"main"}'
+    if (-not (Test-Path $encoderJsonPath)) {
+        Set-Content -Path $encoderJsonPath -Value $encoderConfig -Encoding UTF8
+    } else {
+        try {
+            $enc = Get-Content $encoderJsonPath -Raw | ConvertFrom-Json
+            $enc.keyint_sec = 1
+            $enc | ConvertTo-Json -Compress | Set-Content $encoderJsonPath -Encoding UTF8
+        } catch {}
+    }
 }
 
 # Auto-registra o script nas colecoes de cena do OBS

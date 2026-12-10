@@ -28,11 +28,190 @@ local function log_sync(msg)
     print("[OBS Sync] " .. msg)
 end
 
--- Executa um comando silenciosamente no Windows sem exibir janela CMD
+-- Win32 API via LuaJIT FFI para iniciar processos 100% invisíveis (CREATE_NO_WINDOW)
+-- Evita que janelas de CMD/PowerShell/Terminal abram e minimizem jogos em fullscreen
+local ffi_ok, ffi = pcall(require, "ffi")
+local kernel32 = nil
+local win32_ready = false
+
+if ffi_ok and ffi.os == "Windows" then
+    local cdef_ok = pcall(ffi.cdef, [[
+        typedef uint32_t obs_relay_DWORD;
+        typedef uint16_t obs_relay_WORD;
+        typedef uint8_t  obs_relay_BYTE;
+        typedef int32_t  obs_relay_BOOL;
+        typedef void*    obs_relay_HANDLE;
+        typedef uint16_t obs_relay_WCHAR;
+
+        typedef struct {
+            obs_relay_DWORD  cb;
+            obs_relay_WCHAR* lpReserved;
+            obs_relay_WCHAR* lpDesktop;
+            obs_relay_WCHAR* lpTitle;
+            obs_relay_DWORD  dwX;
+            obs_relay_DWORD  dwY;
+            obs_relay_DWORD  dwXSize;
+            obs_relay_DWORD  dwYSize;
+            obs_relay_DWORD  dwXCountChars;
+            obs_relay_DWORD  dwYCountChars;
+            obs_relay_DWORD  dwFillAttribute;
+            obs_relay_DWORD  dwFlags;
+            obs_relay_WORD   wShowWindow;
+            obs_relay_WORD   cbReserved2;
+            obs_relay_BYTE*  lpReserved2;
+            obs_relay_HANDLE hStdInput;
+            obs_relay_HANDLE hStdOutput;
+            obs_relay_HANDLE hStdError;
+        } obs_relay_STARTUPINFOW;
+
+        typedef struct {
+            obs_relay_HANDLE hProcess;
+            obs_relay_HANDLE hThread;
+            obs_relay_DWORD  dwProcessId;
+            obs_relay_DWORD  dwThreadId;
+        } obs_relay_PROCESS_INFORMATION;
+
+        int MultiByteToWideChar(
+            uint32_t CodePage,
+            obs_relay_DWORD dwFlags,
+            const char* lpMultiByteStr,
+            int cbMultiByte,
+            obs_relay_WCHAR* lpWideCharStr,
+            int cchWideChar
+        );
+
+        obs_relay_BOOL CreateProcessW(
+            const obs_relay_WCHAR* lpApplicationName,
+            obs_relay_WCHAR* lpCommandLine,
+            void* lpProcessAttributes,
+            void* lpThreadAttributes,
+            obs_relay_BOOL bInheritHandles,
+            obs_relay_DWORD dwCreationFlags,
+            void* lpEnvironment,
+            const obs_relay_WCHAR* lpCurrentDirectory,
+            obs_relay_STARTUPINFOW* lpStartupInfo,
+            obs_relay_PROCESS_INFORMATION* lpProcessInformation
+        );
+
+        obs_relay_BOOL CloseHandle(obs_relay_HANDLE hObject);
+    ]])
+    if cdef_ok then
+        local load_ok, lib = pcall(ffi.load, "kernel32")
+        if load_ok and lib then
+            kernel32 = lib
+            win32_ready = true
+        end
+    end
+end
+
+local CREATE_NO_WINDOW = 0x08000000
+local STARTF_USESHOWWINDOW = 0x00000001
+local SW_HIDE = 0
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64_encode(data)
+    local out = {}
+    local len = #data
+    local i = 1
+    while i <= len do
+        local a = data:byte(i) or 0
+        local b = data:byte(i + 1) or 0
+        local c = data:byte(i + 2) or 0
+        local triple = a * 65536 + b * 256 + c
+
+        local c1 = math.floor(triple / 262144) % 64 + 1
+        local c2 = math.floor(triple / 4096) % 64 + 1
+        local c3 = math.floor(triple / 64) % 64 + 1
+        local c4 = triple % 64 + 1
+
+        out[#out + 1] = B64_CHARS:sub(c1, c1)
+        out[#out + 1] = B64_CHARS:sub(c2, c2)
+        if i + 1 <= len then
+            out[#out + 1] = B64_CHARS:sub(c3, c3)
+        else
+            out[#out + 1] = "="
+        end
+        if i + 2 <= len then
+            out[#out + 1] = B64_CHARS:sub(c4, c4)
+        else
+            out[#out + 1] = "="
+        end
+
+        i = i + 3
+    end
+    return table.concat(out)
+end
+
+local function utf8_to_wide(str)
+    if not str or not win32_ready then return nil, 0 end
+    local wlen = kernel32.MultiByteToWideChar(65001, 0, str, -1, nil, 0)
+    if wlen <= 0 then return nil, 0 end
+    local wbuf = ffi.new("obs_relay_WCHAR[?]", wlen)
+    kernel32.MultiByteToWideChar(65001, 0, str, -1, wbuf, wlen)
+    return wbuf, wlen
+end
+
+-- Inicia qualquer executável no Windows sem janela de console e sem bloquear o OBS
+local function spawn_hidden(cmdline, working_dir)
+    if win32_ready then
+        local wcmd = utf8_to_wide(cmdline)
+        if not wcmd then return false end
+
+        local wdir = nil
+        if working_dir and working_dir ~= "" then
+            wdir = utf8_to_wide(working_dir)
+        end
+
+        local si = ffi.new("obs_relay_STARTUPINFOW")
+        si.cb = ffi.sizeof(si)
+        si.dwFlags = STARTF_USESHOWWINDOW
+        si.wShowWindow = SW_HIDE
+
+        local pi = ffi.new("obs_relay_PROCESS_INFORMATION")
+
+        local ok = kernel32.CreateProcessW(
+            nil,
+            wcmd,
+            nil,
+            nil,
+            0,
+            CREATE_NO_WINDOW,
+            nil,
+            wdir,
+            si,
+            pi
+        )
+
+        if ok ~= 0 then
+            kernel32.CloseHandle(pi.hProcess)
+            kernel32.CloseHandle(pi.hThread)
+            return true
+        else
+            log_sync("Erro em CreateProcessW ao executar comando oculto.")
+            return false
+        end
+    end
+
+    os.execute(cmdline)
+    return true
+end
+
+-- Executa um script PowerShell silenciosamente no Windows sem exibir janela CMD/Terminal
 local function run_hidden(cmd)
+    if win32_ready then
+        local wbuf, wlen = utf8_to_wide(cmd)
+        if wbuf and wlen > 1 then
+            local utf16le_bytes = ffi.string(wbuf, (wlen - 1) * 2)
+            local encoded = base64_encode(utf16le_bytes)
+            local ps_cmdline = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " .. encoded
+            return spawn_hidden(ps_cmdline, nil)
+        end
+    end
+
     local escaped_cmd = cmd:gsub('"', '""')
     local ps_cmd = string.format('powershell -NoProfile -WindowStyle Hidden -Command "%s"', escaped_cmd)
     os.execute(ps_cmd)
+    return true
 end
 
 -- Captura um frame da live e envia ao Bot para preview no Discord
@@ -126,6 +305,8 @@ local function send_start_webhook(tunnel_base_url)
     run_hidden(ps_script)
 
     -- Agenda a captura da primeira thumbnail após 10 segundos e depois a cada 180 segundos (3 min)
+    obs.timer_remove(initial_thumb_capture)
+    obs.timer_remove(capture_and_upload_thumbnail)
     obs.timer_add(initial_thumb_capture, 10 * 1000)
     obs.timer_add(capture_and_upload_thumbnail, 180 * 1000)
 end
@@ -159,7 +340,19 @@ local function start_mediamtx()
     if f then
         f:close()
         print("[OBS Sync] Inicializando MediaMTX em segundo plano...")
-        local cmd = string.format("if (-not (Get-Process 'mediamtx' -ErrorAction SilentlyContinue)) { Start-Process -FilePath '%s' -ArgumentList '%s' -WorkingDirectory '%s' -WindowStyle Hidden }", mediamtx_exe, config_file, script_dir)
+        local cmd = string.format(
+            "if (-not (Get-Process 'mediamtx' -ErrorAction SilentlyContinue)) { " ..
+            "$psi = New-Object System.Diagnostics.ProcessStartInfo; " ..
+            "$psi.FileName = '%s'; " ..
+            "$psi.Arguments = '\"%s\"'; " ..
+            "$psi.WorkingDirectory = '%s'; " ..
+            "$psi.CreateNoWindow = $true; " ..
+            "$psi.UseShellExecute = $false; " ..
+            "[System.Diagnostics.Process]::Start($psi) | Out-Null }",
+            mediamtx_exe:gsub("'", "''"),
+            config_file:gsub("'", "''"),
+            script_dir:gsub("'", "''")
+        )
         run_hidden(cmd)
     else
         print("[OBS Sync] mediamtx.exe não encontrado em " .. script_dir .. ". Execute install-relay.bat.")
@@ -168,7 +361,7 @@ end
 
 -- Encerra MediaMTX e Cloudflared
 local function stop_all_processes()
-    run_hidden("Stop-Process -Name 'cloudflared' -Force -ErrorAction SilentlyContinue; Stop-Process -Name 'mediamtx' -Force -ErrorAction SilentlyContinue")
+    spawn_hidden('taskkill.exe /F /IM cloudflared.exe /IM mediamtx.exe', nil)
 end
 
 -- Função de polling para capturar a URL do Cloudflare Tunnel
@@ -213,8 +406,8 @@ local function start_tunnel()
     attempts = 0
 
     print("[OBS Sync] Iniciando Cloudflare Quick Tunnel...")
-    local cmd = string.format("Start-Process -FilePath '%s' -ArgumentList 'tunnel --url http://localhost:8888 --logfile \"%s\"' -WindowStyle Hidden", cloudflared_exe, log_file)
-    run_hidden(cmd)
+    local cmdline = string.format('"%s" tunnel --url http://localhost:8888 --logfile "%s"', cloudflared_exe, log_file)
+    spawn_hidden(cmdline, script_dir)
 
     if not tunnel_timer_active then
         tunnel_timer_active = true
@@ -238,7 +431,7 @@ local function on_event(event)
         end
         obs.timer_remove(initial_thumb_capture)
         obs.timer_remove(capture_and_upload_thumbnail)
-        run_hidden("Stop-Process -Name 'cloudflared' -Force -ErrorAction SilentlyContinue")
+        spawn_hidden('taskkill.exe /F /IM cloudflared.exe', nil)
         send_stop_webhook()
     end
 end

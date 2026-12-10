@@ -38,7 +38,11 @@ sem nenhuma perda de nitidez e com baixíssima latência!
 
 4. Adicione o seu jogo ou tela na lista de "Fontes" do OBS (Captura de Jogo ou Captura de Tela).
 
-5. Clique no botão "INICIAR TRANSMISSÃO"!
+5. (Opcional, mas recomendado para fluidez máxima):
+   Em Configurações -> Saída -> Transmissão no OBS, confira se o "Intervalo de Keyframe"
+   está em 1s ou 2s (nunca deixe em 0s ou Automático). O instalador já tenta configurar isso para você!
+
+6. Clique no botão "INICIAR TRANSMISSÃO"!
 
 --------------------------------------------------------------------------------
  ✨ O QUE ACONTECE A SEGUIR:
