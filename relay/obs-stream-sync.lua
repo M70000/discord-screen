@@ -304,14 +304,14 @@ local function send_start_webhook(tunnel_base_url)
         "$ready = $false; " ..
         "if ($tUrl -ne '') { " ..
         "    $finalUrl = $tUrl + '/' + $sub + '/index.m3u8'; " ..
-        "    for ($j = 0; $j -lt 8; $j++) { " ..
+        "    for ($j = 0; $j -lt 10; $j++) { " ..
         "        try { $null = Invoke-WebRequest -Uri $finalUrl -Method Get -UseBasicParsing -TimeoutSec 2; $ready = $true; break } " ..
         "        catch { Start-Sleep -Milliseconds 1000 } " ..
         "    } " ..
         "}; " ..
         "if (-not $ready) { " ..
         "    Add-Content -Path $logPath -Value ('[Fallback] Tunel Cloudflare indisponivel (' + $tUrl + '). Iniciando fallback via localhost.run (SSH)...'); " ..
-        "    Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "    Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -or $_.CommandLine -like '*discord-relay*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
         "    $finalUrl = ''; " ..
         "    $sshOut = Join-Path $sDir ('ssh-tunnel-' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + '.log'); " ..
         "    $sshErr = $sshOut + '.err'; " ..
@@ -404,7 +404,7 @@ end
 -- Encerra apenas os túneis iniciados por este relay (cloudflared e ssh localhost.run)
 local function stop_relay_tunnels()
     local ps_cmd =
-        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -or $_.CommandLine -like '*discord-relay*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
         "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     run_hidden(ps_cmd)
 end
@@ -447,7 +447,7 @@ local function check_tunnel_ready()
     end
 end
 
--- Inicia o Cloudflare Quick Tunnel ao começar a live
+-- Inicia o túnel (prioridade: Cloudflare Named Tunnel em ~/.cloudflared/discord-relay.yml; fallback: Quick Tunnel -> localhost.run SSH)
 local function start_tunnel()
     local cloudflared_exe = script_dir .. "cloudflared.exe"
     local f = io.open(cloudflared_exe, "r")
@@ -462,12 +462,54 @@ local function start_tunnel()
     current_tunnel_log = script_dir .. "cloudflared-" .. tostring(os.time()) .. "-" .. tostring(session_seq) .. ".log"
     attempts = 0
 
+    -- Verifica se há um Cloudflare Named Tunnel configurado localmente (~/.cloudflared/discord-relay.yml)
+    local user_profile = os.getenv("USERPROFILE") or ""
+    if user_profile ~= "" then
+        local cfg_path = user_profile .. "\\.cloudflared\\discord-relay.yml"
+        local cf_cfg = io.open(cfg_path, "r")
+        if cf_cfg then
+            local cfg_content = cf_cfg:read("*a") or ""
+            cf_cfg:close()
+            local named_host = cfg_content:match("hostname:%s*([%w%.%-]+)")
+            if named_host and named_host ~= "" then
+                log_sync("Iniciando Cloudflare Named Tunnel (https://" .. named_host .. ")...")
+                local ps_named = string.format(
+                    "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -or $_.CommandLine -like '*discord-relay*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+                    "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+                    "for ($i = 0; $i -lt 20; $i++) { " ..
+                    "    $alive = @(Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe' OR Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { ($_.Name -eq 'cloudflared.exe' -and ($_.CommandLine -like '*localhost:8888*' -or $_.CommandLine -like '*discord-relay*')) -or ($_.Name -eq 'ssh.exe' -and $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*') }); " ..
+                    "    if ($alive.Count -eq 0) { break }; " ..
+                    "    Start-Sleep -Milliseconds 100 " ..
+                    "}; " ..
+                    "Get-ChildItem -Path '%s' -Filter 'cloudflared*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ..
+                    "Get-ChildItem -Path '%s' -Filter 'ssh-tunnel*.log*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ..
+                    "$psi = New-Object System.Diagnostics.ProcessStartInfo; " ..
+                    "$psi.FileName = '%s'; " ..
+                    "$psi.Arguments = 'tunnel --config \"%s\" --logfile \"%s\" run discord-relay'; " ..
+                    "$psi.WorkingDirectory = '%s'; " ..
+                    "$psi.CreateNoWindow = $true; " ..
+                    "$psi.UseShellExecute = $false; " ..
+                    "[System.Diagnostics.Process]::Start($psi) | Out-Null",
+                    script_dir:gsub("'", "''"),
+                    script_dir:gsub("'", "''"),
+                    cloudflared_exe:gsub("'", "''"),
+                    cfg_path:gsub("'", "''"),
+                    current_tunnel_log:gsub("'", "''"),
+                    script_dir:gsub("'", "''")
+                )
+                run_hidden(ps_named)
+                send_start_webhook("https://" .. named_host)
+                return
+            end
+        end
+    end
+
     log_sync("Iniciando Cloudflare Quick Tunnel (log: " .. current_tunnel_log .. ")...")
     local ps_cmd = string.format(
-        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -or $_.CommandLine -like '*discord-relay*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
         "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
         "for ($i = 0; $i -lt 20; $i++) { " ..
-        "    $alive = @(Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe' OR Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { ($_.Name -eq 'cloudflared.exe' -and $_.CommandLine -like '*localhost:8888*') -or ($_.Name -eq 'ssh.exe' -and $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*') }); " ..
+        "    $alive = @(Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe' OR Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { ($_.Name -eq 'cloudflared.exe' -and ($_.CommandLine -like '*localhost:8888*' -or $_.CommandLine -like '*discord-relay*')) -or ($_.Name -eq 'ssh.exe' -and $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*') }); " ..
         "    if ($alive.Count -eq 0) { break }; " ..
         "    Start-Sleep -Milliseconds 100 " ..
         "}; " ..
