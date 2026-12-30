@@ -16,7 +16,7 @@ local session_seq = 0
 local sync_log_file = ""
 local tunnel_timer_active = false
 local attempts = 0
-local max_attempts = 30
+local max_attempts = 15
 local is_streaming = false
 
 local function log_sync(msg)
@@ -288,27 +288,60 @@ local function send_start_webhook(tunnel_base_url)
         end
     end
 
+    tunnel_base_url = tunnel_base_url or ""
     local clean_bot_url = bot_url:gsub("/+$", "")
     local full_url = clean_bot_url .. "/api/stream/start"
-    log_sync(string.format("Disparando webhook START para %s (%dx%d @ %d FPS, Tunnel: %s)", full_url, width, height, fps, tunnel_base_url))
+    log_sync(string.format("Disparando webhook START para %s (%dx%d @ %d FPS, Tunnel: %s)", full_url, width, height, fps, tunnel_base_url ~= "" and tunnel_base_url or "fallback"))
 
     local ps_script = string.format(
-        "$u = '%s'; $tUrl = '%s'; $sec = '%s'; $logPath = '%s'; " ..
+        "$u = '%s'; $tUrl = '%s'; $sec = '%s'; $logPath = '%s'; $sDir = '%s'; " ..
         "$sub = 'live/live'; " ..
         "for ($i = 0; $i -lt 10; $i++) { " ..
         "    try { $null = Invoke-WebRequest -Uri 'http://localhost:8888/live/live/index.m3u8' -Method Get -UseBasicParsing -TimeoutSec 2; $sub = 'live/live'; break } " ..
         "    catch { try { $null = Invoke-WebRequest -Uri 'http://localhost:8888/live/index.m3u8' -Method Get -UseBasicParsing -TimeoutSec 2; $sub = 'live'; break } catch { Start-Sleep -Milliseconds 600 } } " ..
         "}; " ..
-        "$finalUrl = $tUrl + '/' + $sub + '/index.m3u8'; " ..
+        "$finalUrl = ''; " ..
         "$ready = $false; " ..
-        "for ($j = 0; $j -lt 15; $j++) { " ..
-        "    try { $null = Invoke-WebRequest -Uri $finalUrl -Method Get -UseBasicParsing -TimeoutSec 3; $ready = $true; break } " ..
-        "    catch { Start-Sleep -Milliseconds 1000 } " ..
+        "if ($tUrl -ne '') { " ..
+        "    $finalUrl = $tUrl + '/' + $sub + '/index.m3u8'; " ..
+        "    for ($j = 0; $j -lt 8; $j++) { " ..
+        "        try { $null = Invoke-WebRequest -Uri $finalUrl -Method Get -UseBasicParsing -TimeoutSec 2; $ready = $true; break } " ..
+        "        catch { Start-Sleep -Milliseconds 1000 } " ..
+        "    } " ..
         "}; " ..
-        "if (-not $ready) { Add-Content -Path $logPath -Value ('[Webhook Start AVISO] Tunel ainda nao respondeu externamente apos 15 tentativas: ' + $finalUrl) }; " ..
-        "$body = @{ userId = $u; streamUrl = $finalUrl; secret = $sec; width = %d; height = %d; fps = %d } | ConvertTo-Json -Compress; " ..
-        "try { $res = Invoke-RestMethod -Uri '%s' -Method Post -ContentType 'application/json' -Headers @{ 'X-Webhook-Secret' = $sec } -Body $body -TimeoutSec 10; Add-Content -Path $logPath -Value ('[Webhook Start OK] ' + ($res | ConvertTo-Json -Compress)) } catch { Add-Content -Path $logPath -Value ('[Webhook Start ERRO] ' + $_.Exception.Message) }",
-        discord_user_id:gsub("'", "''"), tunnel_base_url:gsub("'", "''"), webhook_secret:gsub("'", "''"), sync_log_file:gsub("'", "''"), width, height, fps, full_url:gsub("'", "''")
+        "if (-not $ready) { " ..
+        "    Add-Content -Path $logPath -Value ('[Fallback] Tunel Cloudflare indisponivel (' + $tUrl + '). Iniciando fallback via localhost.run (SSH)...'); " ..
+        "    Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "    $finalUrl = ''; " ..
+        "    $sshOut = Join-Path $sDir ('ssh-tunnel-' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + '.log'); " ..
+        "    $sshErr = $sshOut + '.err'; " ..
+        "    $sshProc = Start-Process -FilePath 'ssh.exe' -ArgumentList '-T -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=8 -R 80:localhost:8888 nokey@localhost.run' -RedirectStandardOutput $sshOut -RedirectStandardError $sshErr -WindowStyle Hidden -PassThru; " ..
+        "    $lhrUrl = ''; " ..
+        "    for ($k = 0; $k -lt 40; $k++) { " ..
+        "        if (Test-Path $sshOut) { " ..
+        "            $outTxt = Get-Content -Path $sshOut -Raw -ErrorAction SilentlyContinue; " ..
+        "            if ($outTxt -match '(https://[a-zA-Z0-9\\.\\-]+\\.lhr\\.life)') { $lhrUrl = $matches[1]; break } " ..
+        "        }; " ..
+        "        if ($sshProc -and $sshProc.HasExited) { break }; " ..
+        "        Start-Sleep -Milliseconds 300 " ..
+        "    }; " ..
+        "    if ($lhrUrl -ne '') { " ..
+        "        $tUrl = $lhrUrl; " ..
+        "        $finalUrl = $tUrl + '/' + $sub + '/index.m3u8'; " ..
+        "        Add-Content -Path $logPath -Value ('[Fallback OK] Tunel localhost.run ativo: ' + $tUrl); " ..
+        "        for ($w = 0; $w -lt 4; $w++) { " ..
+        "            try { $null = Invoke-WebRequest -Uri $finalUrl -Method Get -UseBasicParsing -TimeoutSec 3; break } " ..
+        "            catch { Start-Sleep -Milliseconds 1000 } " ..
+        "        } " ..
+        "    } else { " ..
+        "        Add-Content -Path $logPath -Value '[Fallback ERRO] Nao foi possivel obter URL do localhost.run' " ..
+        "    } " ..
+        "}; " ..
+        "if ($finalUrl -ne '') { " ..
+        "    $body = @{ userId = $u; streamUrl = $finalUrl; secret = $sec; width = %d; height = %d; fps = %d } | ConvertTo-Json -Compress; " ..
+        "    try { $res = Invoke-RestMethod -Uri '%s' -Method Post -ContentType 'application/json' -Headers @{ 'X-Webhook-Secret' = $sec } -Body $body -TimeoutSec 10; Add-Content -Path $logPath -Value ('[Webhook Start OK] ' + ($res | ConvertTo-Json -Compress)) } catch { Add-Content -Path $logPath -Value ('[Webhook Start ERRO] ' + $_.Exception.Message) } " ..
+        "}",
+        discord_user_id:gsub("'", "''"), tunnel_base_url:gsub("'", "''"), webhook_secret:gsub("'", "''"), sync_log_file:gsub("'", "''"), script_dir:gsub("'", "''"), width, height, fps, full_url:gsub("'", "''")
     )
 
     run_hidden(ps_script)
@@ -368,9 +401,18 @@ local function start_mediamtx()
     end
 end
 
--- Encerra MediaMTX e Cloudflared
+-- Encerra apenas os túneis iniciados por este relay (cloudflared e ssh localhost.run)
+local function stop_relay_tunnels()
+    local ps_cmd =
+        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    run_hidden(ps_cmd)
+end
+
+-- Encerra MediaMTX e apenas os túneis do relay
 local function stop_all_processes()
-    spawn_hidden('taskkill.exe /F /IM cloudflared.exe /IM mediamtx.exe', nil)
+    stop_relay_tunnels()
+    run_hidden("Stop-Process -Name mediamtx -Force -ErrorAction SilentlyContinue")
 end
 
 -- Função de polling para capturar a URL do Cloudflare Tunnel
@@ -400,7 +442,8 @@ local function check_tunnel_ready()
     if attempts >= max_attempts then
         obs.timer_remove(check_tunnel_ready)
         tunnel_timer_active = false
-        log_sync("Tempo limite excedido ao obter URL do túnel Cloudflare.")
+        log_sync("Tempo limite excedido ao obter URL do túnel Cloudflare. Acionando fallback...")
+        send_start_webhook("")
     end
 end
 
@@ -409,7 +452,8 @@ local function start_tunnel()
     local cloudflared_exe = script_dir .. "cloudflared.exe"
     local f = io.open(cloudflared_exe, "r")
     if not f then
-        log_sync("cloudflared.exe não encontrado em " .. script_dir .. ". Execute install-relay.bat.")
+        log_sync("cloudflared.exe não encontrado em " .. script_dir .. ". Acionando fallback SSH...")
+        send_start_webhook("")
         return
     end
     f:close()
@@ -420,9 +464,15 @@ local function start_tunnel()
 
     log_sync("Iniciando Cloudflare Quick Tunnel (log: " .. current_tunnel_log .. ")...")
     local ps_cmd = string.format(
-        "Stop-Process -Name cloudflared -Force -ErrorAction SilentlyContinue; " ..
-        "for ($i = 0; $i -lt 20; $i++) { if (-not (Get-Process cloudflared -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }; " ..
+        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " ..
+        "for ($i = 0; $i -lt 20; $i++) { " ..
+        "    $alive = @(Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe' OR Name='ssh.exe'\" -ErrorAction SilentlyContinue | Where-Object { ($_.Name -eq 'cloudflared.exe' -and $_.CommandLine -like '*localhost:8888*') -or ($_.Name -eq 'ssh.exe' -and $_.CommandLine -like '*localhost:8888*' -and $_.CommandLine -like '*localhost.run*') }); " ..
+        "    if ($alive.Count -eq 0) { break }; " ..
+        "    Start-Sleep -Milliseconds 100 " ..
+        "}; " ..
         "Get-ChildItem -Path '%s' -Filter 'cloudflared*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ..
+        "Get-ChildItem -Path '%s' -Filter 'ssh-tunnel*.log*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ..
         "$psi = New-Object System.Diagnostics.ProcessStartInfo; " ..
         "$psi.FileName = '%s'; " ..
         "$psi.Arguments = 'tunnel --url http://localhost:8888 --logfile \"%s\"'; " ..
@@ -430,6 +480,7 @@ local function start_tunnel()
         "$psi.CreateNoWindow = $true; " ..
         "$psi.UseShellExecute = $false; " ..
         "[System.Diagnostics.Process]::Start($psi) | Out-Null",
+        script_dir:gsub("'", "''"),
         script_dir:gsub("'", "''"),
         cloudflared_exe:gsub("'", "''"),
         current_tunnel_log:gsub("'", "''"),
@@ -459,7 +510,7 @@ local function on_event(event)
         end
         obs.timer_remove(initial_thumb_capture)
         obs.timer_remove(capture_and_upload_thumbnail)
-        spawn_hidden('taskkill.exe /F /IM cloudflared.exe', nil)
+        stop_relay_tunnels()
         send_stop_webhook()
     end
 end
