@@ -2084,6 +2084,26 @@
         console.log('Buffering live stream frames...');
       });
 
+      async function refreshStreamSrc() {
+        if (urlParams.get('src')) return;
+        const match = window.location.pathname.match(/^\/(?:watch|live)\/([^/]+)/);
+        if (!match) return;
+        const id = match[1];
+        try {
+          const res = await fetch('/api/stream/status/' + encodeURIComponent(id), { cache: 'no-store' });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.active && data.stream && data.stream.streamUrl) {
+            if (data.stream.streamUrl !== streamSrc) {
+              streamSrc = data.stream.streamUrl;
+              window.__STREAM_SRC__ = streamSrc;
+              reconnectAttempts = 0;
+              showToast('🔄 Novo sinal detectado, reconectando...');
+            }
+          }
+        } catch (e) {}
+      }
+
       function scheduleAutoReconnect(delayMs = 2500) {
         if (reconnectTimer) return;
         reconnectAttempts++;
@@ -2093,8 +2113,9 @@
         }
 
         showToast(`Reconectando à transmissão (tentativa ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
-        reconnectTimer = setTimeout(() => {
+        reconnectTimer = setTimeout(async () => {
           reconnectTimer = null;
+          await refreshStreamSrc();
           initStream();
         }, delayMs);
       }
@@ -2227,9 +2248,10 @@
         }
       }
 
-      btnReconnect.addEventListener('click', () => {
+      btnReconnect.addEventListener('click', async () => {
         reconnectAttempts = 0;
         showToast('Tentando reconectar agora...');
+        await refreshStreamSrc();
         initStream();
       });
 

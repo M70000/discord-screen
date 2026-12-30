@@ -11,10 +11,12 @@ local stream_key = DEFAULT_STREAM_KEY
 
 local script_dir = ""
 local log_file = ""
+local current_tunnel_log = ""
+local session_seq = 0
 local sync_log_file = ""
 local tunnel_timer_active = false
 local attempts = 0
-local max_attempts = 20
+local max_attempts = 30
 local is_streaming = false
 
 local function log_sync(msg)
@@ -226,6 +228,7 @@ local function capture_and_upload_thumbnail()
 
     local ps_script = string.format(
         "$u = '%s'; $sec = '%s'; $tPath = '%s'; " ..
+        "Remove-Item -Path $tPath -Force -ErrorAction SilentlyContinue; " ..
         "if (Get-Command ffmpeg -ErrorAction SilentlyContinue) { try { & ffmpeg -y -i http://localhost:8888/live/live/index.m3u8 -vframes 1 -q:v 3 -vf scale=1280:720 $tPath -loglevel error } catch {} }; " ..
         "if (-not (Test-Path $tPath) -or (Get-Item $tPath).Length -eq 0) { " ..
         "    try { " ..
@@ -290,16 +293,22 @@ local function send_start_webhook(tunnel_base_url)
     log_sync(string.format("Disparando webhook START para %s (%dx%d @ %d FPS, Tunnel: %s)", full_url, width, height, fps, tunnel_base_url))
 
     local ps_script = string.format(
-        "$u = '%s'; $tUrl = '%s'; $sec = '%s'; " ..
+        "$u = '%s'; $tUrl = '%s'; $sec = '%s'; $logPath = '%s'; " ..
         "$sub = 'live/live'; " ..
         "for ($i = 0; $i -lt 10; $i++) { " ..
         "    try { $null = Invoke-WebRequest -Uri 'http://localhost:8888/live/live/index.m3u8' -Method Get -UseBasicParsing -TimeoutSec 2; $sub = 'live/live'; break } " ..
         "    catch { try { $null = Invoke-WebRequest -Uri 'http://localhost:8888/live/index.m3u8' -Method Get -UseBasicParsing -TimeoutSec 2; $sub = 'live'; break } catch { Start-Sleep -Milliseconds 600 } } " ..
         "}; " ..
         "$finalUrl = $tUrl + '/' + $sub + '/index.m3u8'; " ..
+        "$ready = $false; " ..
+        "for ($j = 0; $j -lt 15; $j++) { " ..
+        "    try { $null = Invoke-WebRequest -Uri $finalUrl -Method Get -UseBasicParsing -TimeoutSec 3; $ready = $true; break } " ..
+        "    catch { Start-Sleep -Milliseconds 1000 } " ..
+        "}; " ..
+        "if (-not $ready) { Add-Content -Path $logPath -Value ('[Webhook Start AVISO] Tunel ainda nao respondeu externamente apos 15 tentativas: ' + $finalUrl) }; " ..
         "$body = @{ userId = $u; streamUrl = $finalUrl; secret = $sec; width = %d; height = %d; fps = %d } | ConvertTo-Json -Compress; " ..
-        "try { $res = Invoke-RestMethod -Uri '%s' -Method Post -ContentType 'application/json' -Headers @{ 'X-Webhook-Secret' = $sec } -Body $body -TimeoutSec 10; Add-Content -Path '%s' -Value ('[Webhook Start OK] ' + ($res | ConvertTo-Json -Compress)) } catch { Add-Content -Path '%s' -Value ('[Webhook Start ERRO] ' + $_.Exception.Message) }",
-        discord_user_id, tunnel_base_url, webhook_secret, width, height, fps, full_url, sync_log_file, sync_log_file
+        "try { $res = Invoke-RestMethod -Uri '%s' -Method Post -ContentType 'application/json' -Headers @{ 'X-Webhook-Secret' = $sec } -Body $body -TimeoutSec 10; Add-Content -Path $logPath -Value ('[Webhook Start OK] ' + ($res | ConvertTo-Json -Compress)) } catch { Add-Content -Path $logPath -Value ('[Webhook Start ERRO] ' + $_.Exception.Message) }",
+        discord_user_id:gsub("'", "''"), tunnel_base_url:gsub("'", "''"), webhook_secret:gsub("'", "''"), sync_log_file:gsub("'", "''"), width, height, fps, full_url:gsub("'", "''")
     )
 
     run_hidden(ps_script)
@@ -367,17 +376,21 @@ end
 -- Função de polling para capturar a URL do Cloudflare Tunnel
 local function check_tunnel_ready()
     attempts = attempts + 1
-    local f = io.open(log_file, "r")
+    local target_log = current_tunnel_log ~= "" and current_tunnel_log or log_file
+    local f = io.open(target_log, "r")
     if f then
         local content = f:read("*a")
         f:close()
 
-        -- Procura por https://*.trycloudflare.com no log
-        local tunnel_url = content:match("(https://[%w%-]+%.trycloudflare%.com)")
+        -- Procura pela última ocorrência de https://*.trycloudflare.com no log da sessão atual
+        local tunnel_url = nil
+        for u in content:gmatch("(https://[%w%-]+%.trycloudflare%.com)") do
+            tunnel_url = u
+        end
         if tunnel_url then
             obs.timer_remove(check_tunnel_ready)
             tunnel_timer_active = false
-            print("[OBS Sync] Túnel Cloudflare ativo: " .. tunnel_url)
+            log_sync("Túnel Cloudflare ativo: " .. tunnel_url)
 
             send_start_webhook(tunnel_url)
             return
@@ -387,7 +400,7 @@ local function check_tunnel_ready()
     if attempts >= max_attempts then
         obs.timer_remove(check_tunnel_ready)
         tunnel_timer_active = false
-        print("[OBS Sync] Tempo limite excedido ao obter URL do túnel Cloudflare.")
+        log_sync("Tempo limite excedido ao obter URL do túnel Cloudflare.")
     end
 end
 
@@ -396,18 +409,33 @@ local function start_tunnel()
     local cloudflared_exe = script_dir .. "cloudflared.exe"
     local f = io.open(cloudflared_exe, "r")
     if not f then
-        print("[OBS Sync] cloudflared.exe não encontrado em " .. script_dir .. ". Execute install-relay.bat.")
+        log_sync("cloudflared.exe não encontrado em " .. script_dir .. ". Execute install-relay.bat.")
         return
     end
     f:close()
 
-    -- Remove log anterior se existir
-    os.remove(log_file)
+    session_seq = session_seq + 1
+    current_tunnel_log = script_dir .. "cloudflared-" .. tostring(os.time()) .. "-" .. tostring(session_seq) .. ".log"
     attempts = 0
 
-    print("[OBS Sync] Iniciando Cloudflare Quick Tunnel...")
-    local cmdline = string.format('"%s" tunnel --url http://localhost:8888 --logfile "%s"', cloudflared_exe, log_file)
-    spawn_hidden(cmdline, script_dir)
+    log_sync("Iniciando Cloudflare Quick Tunnel (log: " .. current_tunnel_log .. ")...")
+    local ps_cmd = string.format(
+        "Stop-Process -Name cloudflared -Force -ErrorAction SilentlyContinue; " ..
+        "for ($i = 0; $i -lt 20; $i++) { if (-not (Get-Process cloudflared -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }; " ..
+        "Get-ChildItem -Path '%s' -Filter 'cloudflared*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ..
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo; " ..
+        "$psi.FileName = '%s'; " ..
+        "$psi.Arguments = 'tunnel --url http://localhost:8888 --logfile \"%s\"'; " ..
+        "$psi.WorkingDirectory = '%s'; " ..
+        "$psi.CreateNoWindow = $true; " ..
+        "$psi.UseShellExecute = $false; " ..
+        "[System.Diagnostics.Process]::Start($psi) | Out-Null",
+        script_dir:gsub("'", "''"),
+        cloudflared_exe:gsub("'", "''"),
+        current_tunnel_log:gsub("'", "''"),
+        script_dir:gsub("'", "''")
+    )
+    run_hidden(ps_cmd)
 
     if not tunnel_timer_active then
         tunnel_timer_active = true
